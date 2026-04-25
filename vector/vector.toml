@@ -1,0 +1,112 @@
+data_dir = "/var/lib/vector"
+
+[api]
+enabled = true
+address = "0.0.0.0:8686"
+
+[sources.docker_logs]
+type = "docker_logs"
+docker_host = "unix:///var/run/docker.sock"
+include_labels = ["logging.enabled=true"]
+
+[transforms.parse_json]
+type = "remap"
+inputs = ["docker_logs"]
+source = '''
+# Parse JSON from the message field
+if is_string(.message) {
+  parsed, err = parse_json(.message)
+  if err == null {
+    .parsed_message = parsed
+  } else {
+    .parsed_message = {"raw_message": .message}
+  }
+} else {
+  .parsed_message = .message
+}
+
+# Add service metadata
+.service_name = .container_name
+.environment = "production"
+.log_type = "application"
+
+# Extract timestamp if available
+if exists(.parsed_message.time) {
+  .timestamp = .parsed_message.time
+} else if exists(.parsed_message.timestamp) {
+  .timestamp = .parsed_message.timestamp
+}
+
+# Extract level if available
+if exists(.parsed_message.level) {
+  .level = .parsed_message.level
+} else if exists(.parsed_message.lvl) {
+  .level = .parsed_message.lvl
+}
+
+# Extract correlation ID if available
+if exists(.parsed_message.correlationId) {
+  .correlation_id = .parsed_message.correlationId
+}
+
+# Extract message
+if exists(.parsed_message.message) {
+  .log_message = .parsed_message.message
+} else if exists(.parsed_message.msg) {
+  .log_message = .parsed_message.msg
+}
+'''
+
+[transforms.enrich_logs]
+type = "remap"
+inputs = ["parse_json"]
+source = '''
+# Add host information
+.host = get_hostname() ?? "unknown"
+
+# Remove conflicting Docker labels to prevent ES mapping issues
+del(.label)
+del(.com)
+
+# Normalize log level
+if exists(.level) {
+  level_lower = downcase(string!(.level))
+  if level_lower == "trace" || level_lower == "debug" {
+    .level = "debug"
+  } else if level_lower == "info" || level_lower == "information" {
+    .level = "info"
+  } else if level_lower == "warn" || level_lower == "warning" {
+    .level = "warn"
+  } else if level_lower == "error" || level_lower == "fatal" || level_lower == "panic" {
+    .level = "error"
+  }
+}
+
+# Add event categorization
+if .level == "error" || .level == "fatal" {
+  .event.category = "error"
+  .event.type = "error"
+} else if .level == "warn" {
+  .event.category = "warning"
+  .event.type = "warning"
+} else {
+  .event.category = "info"
+  .event.type = "info"
+}
+'''
+
+[sinks.elasticsearch]
+type = "elasticsearch"
+inputs = ["enrich_logs"]
+endpoint = "${ELASTICSEARCH_HOST:-http://elasticsearch:9200}"
+bulk.index = "logs-%Y.%m.%d"
+suppress_type_name = true
+
+[sinks.elasticsearch.encoding]
+timestamp_format = "rfc3339"
+
+[sinks.console]
+type = "console"
+inputs = ["enrich_logs"]
+encoding.codec = "json"
+target = "stdout"
